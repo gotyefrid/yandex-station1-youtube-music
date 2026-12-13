@@ -3,7 +3,8 @@
 #   ytmd.py ctl <cmd>  — команда демону: play <auto|track|album|playlist> <запрос>,
 #                        pause, resume, next, prev, stop, seek <±сек|сек>, status, queue
 # yt-dlp держим в памяти: импорт стоит ~3 с, ссылка на трек из живого процесса — 2–5 с.
-# Звук: m4a по HTTP (кэш последних треков в памяти) -> ffmpeg (AAC -> S16LE 44.1k) ->
+# Звук: m4a по HTTP (кэш последних треков в памяти; длинные ffmpeg читает по ссылке сам) ->
+# ffmpeg (AAC -> S16LE 44.1k) ->
 # AudioSink (Java AudioTrack через app_process): звук идёт через микшер Android и
 # смешивается с Алисой. Голос: локальный канал Алисы 127.0.0.1:9875 (класс Voice).
 import os
@@ -34,8 +35,12 @@ SINK_ENV = dict(os.environ, CLASSPATH=HERE + '/AudioSink.jar', ANDROID_DATA='/da
 SINK_LOST_FOCUS = 3   # код выхода AudioSink: фокус забрали насовсем (включили другую музыку)
 BYTES_PER_SEC = 44100 * 4          # S16LE стерео
 CHUNK = 2 << 20                    # кусок загрузки: без Range YouTube отдаёт медленно
-CACHE_TRACKS = 5                   # сколько последних треков (m4a, ~4 МБ) держим в памяти:
-                                   # перемотка, «продолжи», «назад» — без повторной загрузки
+CACHE_BYTES = 40 << 20             # последние треки в памяти (m4a песни ~4 МБ), всего не больше:
+                                   # перемотка, «продолжи», «назад» — без повторной загрузки.
+                                   # На станции ~1 ГБ на всё, без подкачки: лишнее душит Алису
+STREAM_BYTES = 30 << 20            # трек больше (~30 мин, подборки на часы) в память не берём:
+                                   # ffmpeg читает его по ссылке сам и перематывает через -ss
+CA_FILE = HERE + '/google-ca.pem'  # корни Google для ffmpeg: его mbedtls не разбирает набор Entware
 RECENT_SECONDS = 3600              # «пауза», «дальше» — нам, если играли в последний час
 # Метка «очередь играет» (на Станции 2 её читал распорядитель звука; здесь — для диагностики).
 MARK = HERE + '/playing'
@@ -96,14 +101,16 @@ class Track:
         self.data = bytearray()
         self.done = False
         self.error = None
+        self.stream = False    # длинный: в памяти не держим, ffmpeg читает по ссылке
+        self.dropped = False   # вытеснен из кэша: загрузку бросаем
         self.cond = threading.Condition()
 
 
 class AudioCache:
-    def __init__(self, resolver, size=CACHE_TRACKS):
+    def __init__(self, resolver):
         self.r = resolver
-        self.size = size
         self.items = OrderedDict()
+        self.playing = None    # его не вытесняем: декодер читает из него
         self.lock = threading.Lock()
 
     def get(self, vid):
@@ -114,10 +121,21 @@ class AudioCache:
                 return t
             t = self.items[vid] = Track(vid)
             self.items.move_to_end(vid)
-            while len(self.items) > self.size:   # играющий трек держит свою ссылку сам
-                self.items.popitem(last=False)
+            self._trim()
         threading.Thread(target=self._download, args=(t,), daemon=True).start()
         return t
+
+    def _trim(self):
+        """Старые треки — вон, пока кэш больше CACHE_BYTES. Последний (новый или следующий)
+        и играющий не трогаем."""
+        total = sum(len(t.data) for t in self.items.values())
+        for vid in list(self.items)[:-1]:
+            if total <= CACHE_BYTES:
+                break
+            if vid != self.playing:
+                t = self.items.pop(vid)
+                t.dropped = True
+                total -= len(t.data)
 
     def _download(self, t):
         try:
@@ -145,10 +163,17 @@ class AudioCache:
                 return self._finish(t, 'загрузка оборвалась: %s' % e)
             except OSError as e:
                 return self._finish(t, 'загрузка оборвалась: %s' % e)
+            if not pos and total > STREAM_BYTES:
+                t.stream = True
+                break
+            if t.dropped:
+                return self._finish(t, 'вытеснен из кэша')
             with t.cond:
                 t.data += data
                 t.cond.notify_all()
             pos += len(data)
+            with self.lock:
+                self._trim()
             if not data or (total and pos >= total):
                 break
         self._finish(t, None)
@@ -302,24 +327,40 @@ class Player:
         if gen != self.gen:  # пока ждали очереди к yt-dlp, включили другое
             return
         track = self.cache.get(vid)
+        self.cache.playing = vid
         with track.cond:   # ждём первые данные (или ошибку)
             while not track.data and not track.done and gen == self.gen:
                 track.cond.wait(1)
         if gen != self.gen:
             return
-        if not track.data:
+        url = None
+        if track.stream:
+            # shortcut: ссылка живёт ~6 ч — подборка дольше оборвётся и пойдёт следующий трек;
+            # если мешает — перезапускать ffmpeg со свежей ссылкой с места обрыва
+            try:
+                url = self.r.url(vid)
+            except Exception as e:  # noqa: BLE001
+                track.error = 'нет ссылки: %s' % e
+        if not track.data and not url:
             log(title, '-', track.error)
             return self._done(gen, False)
         with self.lock:
             if gen != self.gen:
                 return
-            dec = subprocess.Popen(DECODER, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            if url:
+                dec = subprocess.Popen(DECODER[:4] + ['-nostdin', '-ca_file', CA_FILE,
+                                                      '-ss', '%.2f' % (offset / BYTES_PER_SEC), '-i', url]
+                                       + DECODER[6:], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+            else:
+                dec = subprocess.Popen(DECODER, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
             sink = subprocess.Popen(SINK, stdin=subprocess.PIPE, env=SINK_ENV)
             self.procs = [dec, sink]
-        log('играет:', title, '(с %d с)' % (offset // BYTES_PER_SEC) if offset else '')
-        threading.Thread(target=self._feed, args=(gen, track, dec), daemon=True).start()
+        log('играет:', title, '(с %d с)' % (offset // BYTES_PER_SEC) if offset else '', '(поток)' if url else '')
+        if not url:
+            threading.Thread(target=self._feed, args=(gen, track, dec), daemon=True).start()
         threading.Thread(target=self._prefetch, args=(gen, track), daemon=True).start()
-        played, skip, marked = 0, offset, 0
+        # поток начинается сразу с места (-ss), из кэша — с начала, лишнее отбрасываем
+        played, skip, marked = (offset, 0, 0) if url else (0, offset, 0)
         try:
             while True:
                 buf = dec.stdout.read(16384)
@@ -344,7 +385,8 @@ class Player:
             pass
         for p in (dec, sink):
             try:
-                p.stdin.close()
+                if p.stdin:
+                    p.stdin.close()
             except OSError:
                 pass
         sink.wait()

@@ -22,6 +22,9 @@ start() {
   [ -d "$Y/lib/yt_dlp" ] || { echo "нет yt-dlp — выполните: $0 update" >&2; return 1; }
   "$BB" setsid "$PY" "$Y/ytmd.py" </dev/null >>"$Y/ytmd-err.log" 2>&1 &
   echo $! > "$PIDF"
+  # Из автозапуска демон наследует -1000 («не убивать»): при нехватке памяти Android душил бы
+  # Алису (0). 200 — убить нас раньше неё. ffmpeg и AudioSink наследуют от демона.
+  echo 200 > "/proc/$!/oom_score_adj" 2>/dev/null
   i=0; while [ ! -S "$Y/ytm.sock" ] && [ "$i" -lt 30 ]; do sleep 1; i=$((i+1)); done
   [ -S "$Y/ytm.sock" ] && echo "ytmd запущен ($(cat "$PIDF"))" || { echo "ytmd не поднялся, см. $Y/ytmd-err.log" >&2; return 1; }
 }

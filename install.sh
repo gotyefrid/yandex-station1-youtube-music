@@ -16,7 +16,7 @@ START=/data/dropbear/start.sh
 BB=/sbin/busybox
 MARK_BEGIN='# station1-ytm begin'
 MARK_END='# station1-ytm end'
-FILES='src/ytmd.py src/ytmusic.py src/ytm.sh sink/AudioSink.jar'
+FILES='src/ytmd.py src/ytmusic.py src/ytm.sh src/google-ca.pem sink/AudioSink.jar'
 # Python и модули — как у рецепта для Станции 2 (зависимости yt-dlp); ffmpeg — декодер AAC
 PKGS='python3-light python3-asyncio python3-codecs python3-ctypes python3-email python3-logging
   python3-openssl python3-sqlite3 python3-urllib python3-uuid python3-xml ca-certificates curl ffmpeg'
